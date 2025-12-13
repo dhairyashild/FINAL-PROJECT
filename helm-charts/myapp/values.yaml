@@ -1,9 +1,9 @@
 replicaCount: 2
 
 image:
-  repository: 123456789.dkr.ecr.ap-south-1.amazonaws.com/spring-boot-app
+  repository: 123456789.dkr.ecr.ap-south-1.amazonaws.com/spring-app  # ← Matches ECR_REGISTRY/spring-app
   pullPolicy: IfNotPresent
-  tag: "latest"
+  tag: "latest"  # ← Overridden by --set image.tag=${BUILD_NUMBER}
 
 service:
   type: ClusterIP
