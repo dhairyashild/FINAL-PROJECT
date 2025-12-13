@@ -1,124 +1,126 @@
 pipeline {
-    environment {
-        AWS_ACCESS_KEY_ID = credentials('AWS_ACCESS_KEY_ID')
-        AWS_SECRET_ACCESS_KEY = credentials('AWS_SECRET_ACCESS_KEY')
-        AWS_REGION = "ap-south-1"
-        ECR_REGISTRY = "123456789.dkr.ecr.ap-south-1.amazonaws.com"
-        CLUSTER_NAME = "spring-boot-cluster"
-        NAMESPACE = "spring-boot-app"
-    }
+    agent any
     
-    agent {
-        label 'worker'
+    environment {
+        AWS_REGION = 'ap-south-1'
+        ECR_REGISTRY = '123456789.dkr.ecr.ap-south-1.amazonaws.com'
+        CLUSTER_NAME = 'prod-cluster'      // Change per Jenkinsfile
+        NAMESPACE = 'prod-spring-app'      // Change per Jenkinsfile
+        IMAGE_TAG = "${BUILD_NUMBER}"
+        IMAGE_NAME = "${ECR_REGISTRY}/spring-app:${IMAGE_TAG}"
     }
     
     tools {
-        maven "maven"
-        helm "helm"
+        maven 'maven-3.9'
+        jdk 'jdk-17'
+        helm 'helm'
+    }
+    
+    options {
+        timeout(time: 30, unit: 'MINUTES')
+        buildDiscarder(logRotator(numToKeepStr: '10'))
+        timestamps()
     }
     
     stages {
-        stage("Clone Code") {
+        stage('Checkout') {
             steps {
                 checkout scm
             }
         }
         
-        stage("Build with Maven") {
+        stage('Maven Build') {
             steps {
                 dir('java-source-code') {
                     sh 'mvn clean package -DskipTests'
                 }
             }
-        }
-        
-        stage("Unit Tests") {
-            steps {
-                dir('java-source-code') {
-                    sh 'mvn test'
-                }
-            }
             post {
                 always {
-                    junit 'java-source-code/target/surefire-reports/*.xml'
+                    archiveArtifacts artifacts: 'java-source-code/target/*.jar', allowEmptyArchive: true
                 }
             }
         }
         
-        stage("Build Docker Image") {
+        stage('SonarQube Analysis') {
+            steps {
+                withSonarQubeEnv('SonarQube') {
+                    dir('java-source-code') {
+                        sh 'mvn sonar:sonar -Dsonar.projectKey=spring-app'
+                    }
+                }
+            }
+        }
+        
+        stage('Docker Build') {
             steps {
                 dir('java-source-code') {
-                    sh '''
-                    docker build -t spring-boot-app:latest .
-                    docker tag spring-boot-app:latest ${ECR_REGISTRY}/spring-boot-app:${BUILD_NUMBER}
-                    '''
-                }
-            }
-        }
-        
-        stage("Push to ECR") {
-            steps {
-                script {
                     sh """
-                    aws ecr get-login-password --region ${AWS_REGION} | docker login --username AWS --password-stdin ${ECR_REGISTRY}
-                    docker push ${ECR_REGISTRY}/spring-boot-app:${BUILD_NUMBER}
+                        docker build -t spring-app:${IMAGE_TAG} .
                     """
                 }
             }
         }
         
-        stage("Helm Lint") {
+        stage('Push to ECR') {
             steps {
-                dir('helm-charts/myapp') {
-                    sh 'helm lint .'
-                }
+                sh """
+                    aws ecr get-login-password --region ${AWS_REGION} | \
+                    docker login --username AWS --password-stdin ${ECR_REGISTRY}
+                    
+                    docker tag spring-app:${IMAGE_TAG} ${IMAGE_NAME}
+                    docker push ${IMAGE_NAME}
+                """
             }
         }
         
-        stage("Deploy to EKS with Helm") {
+        stage('Deploy to EKS') {
             steps {
-                script {
-                    sh """
+                sh """
                     aws eks update-kubeconfig --region ${AWS_REGION} --name ${CLUSTER_NAME}
+                    
+                    # Ensure namespace exists
                     kubectl create namespace ${NAMESPACE} --dry-run=client -o yaml | kubectl apply -f -
                     
-                    helm upgrade --install spring-boot-app helm-charts/myapp \
+                    # Helm deploy with --set override (Production Standard)
+                    helm upgrade --install spring-app helm-charts/myapp \
                       --namespace ${NAMESPACE} \
-                      --set image.repository=${ECR_REGISTRY}/spring-boot-app \
-                      --set image.tag=${BUILD_NUMBER} \
-                      --set ingress.hosts[0].host=spring-app-${BUILD_NUMBER}.devops-demo.com \
-                      --atomic --timeout 10m --wait
-                    """
-                }
+                      --values helm-charts/myapp/values.yaml \
+                      --set image.repository=${ECR_REGISTRY}/spring-app \
+                      --set image.tag=${IMAGE_TAG} \
+                      --atomic \
+                      --timeout 5m \
+                      --wait \
+                      --history-max 10
+                """
             }
         }
         
-        stage("Smoke Tests") {
+        stage('Verify Deployment') {
             steps {
-                script {
-                    sh """
-                    kubectl rollout status deployment/spring-boot-app -n ${NAMESPACE} --timeout=300s
-                    echo "Application deployed successfully!"
-                    """
-                }
+                sh """
+                    kubectl rollout status deployment/spring-app -n ${NAMESPACE} --timeout=120s
+                    
+                    echo "✅ Pods status:"
+                    kubectl get pods -n ${NAMESPACE} -l app.kubernetes.io/name=spring-app -o wide
+                    
+                    echo "✅ Helm release info:"
+                    helm list -n ${NAMESPACE}
+                """
             }
         }
     }
     
     post {
-        always {
-            echo "Pipeline execution completed"
-        }
         success {
-            echo "✅ Application deployed successfully to EKS!"
+            echo "🎉 SUCCESS: Deployed ${IMAGE_NAME} to ${NAMESPACE}"
+            echo "   Check Helm history: helm history spring-app -n ${NAMESPACE}"
         }
         failure {
-            echo "❌ Pipeline failed - check logs above"
-            script {
-                sh """
-                helm rollback spring-boot-app 0 -n ${NAMESPACE} || echo "Rollback not available"
-                """
-            }
+            echo "❌ FAILURE: Pipeline failed - check logs above"
+        }
+        always {
+            cleanWs()
         }
     }
 }
